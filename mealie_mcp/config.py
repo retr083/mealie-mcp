@@ -1,5 +1,7 @@
+from typing import Annotated
+
 from pydantic import AnyHttpUrl, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -20,9 +22,12 @@ class Settings(BaseSettings):
     mcp_scope: str = "mealie"
     # Redirect URIs a dynamically-registered client may use. Claude's hosted surfaces
     # (web/desktop/mobile) use the claude.ai callback; Claude Code uses a loopback
-    # redirect on a random port (port is ignored when matching).
-    mcp_allowed_redirect_uris: list[str] = [
+    # redirect on a random port (port is ignored when matching). Muse (Meta AI) uses
+    # the agent.meta.ai callback. Set via env as a comma-separated list (NoDecode stops
+    # pydantic-settings from demanding JSON, which made a plain URL crash startup).
+    mcp_allowed_redirect_uris: Annotated[list[str], NoDecode] = [
         "https://claude.ai/api/mcp/auth_callback",
+        "https://agent.meta.ai/api/hatch/oauth/callback",
         "http://localhost/callback",
         "http://127.0.0.1/callback",
     ]

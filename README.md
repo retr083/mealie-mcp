@@ -137,7 +137,7 @@ Every failure toast in Claude includes an `ofid_…` reference; if you file an i
 | `MCP_DATA_DIR` | `/data` | Where `auth_state.json` lives |
 | `MCP_ACCESS_TOKEN_TTL` | `3600` | Access token lifetime (s). Claude refreshes automatically. |
 | `MCP_REFRESH_TOKEN_TTL` | `2592000` | Refresh token lifetime (s) — how long before you must log in again |
-| `MCP_ALLOWED_REDIRECT_URIS` | claude.ai callback + loopback | Comma-separated allowlist for OAuth clients |
+| `MCP_ALLOWED_REDIRECT_URIS` | claude.ai, Meta (Muse) callbacks + loopback | Comma-separated allowlist for OAuth clients |
 
 ## Security notes
 
