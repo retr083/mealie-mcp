@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import binascii
 import logging
+import re
+import unicodedata
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
@@ -148,12 +150,22 @@ async def get_recipe(slug: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=WRITE)
-async def import_recipe_from_url(url: str, include_tags: bool = True, tags: list[str] | None = None) -> dict[str, Any]:
-    """Scrape a recipe web page into Mealie. Returns the new recipe. `tags` are extra tag names
-    to add after import (created if missing, matched case-insensitively by name or slug)."""
+async def import_recipe_from_url(
+    url: str,
+    include_tags: bool = True,
+    tags: list[str] | None = None,
+    categories: list[str] | None = None,
+    kitchen_tools: list[str] | None = None,
+) -> dict[str, Any]:
+    """Scrape a recipe web page into Mealie. Returns the new recipe. `tags`, `categories` and
+    `kitchen_tools` (equipment) are extra names to add after import (created if missing)."""
     slug = await mealie().post("/api/recipes/create/url", {"url": url, "includeTags": include_tags})
-    if tags:
-        await _apply_recipe_tags(slug, add=tags, remove=[])
+    if _clean_names(tags):
+        await _apply_organizers(slug, "tags", tags)
+    if _clean_names(categories):
+        await _apply_organizers(slug, "categories", categories)
+    if _clean_names(kitchen_tools):
+        await _apply_organizers(slug, "tools", kitchen_tools)
     return recipe_full(await mealie().get(f"/api/recipes/{slug}"))
 
 
@@ -168,9 +180,20 @@ async def create_recipe(
     cook_time: str | None = None,
     total_time: str | None = None,
     source_url: str | None = None,
+    tags: list[str] | None = None,
+    categories: list[str] | None = None,
+    kitchen_tools: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create a recipe from scratch. Ingredients are free-text lines ("2 cups flour");
-    instructions are one string per step. Times are free text ("20 minutes")."""
+    instructions are one string per step. Times are free text ("20 minutes"). Tags,
+    categories and kitchen_tools (equipment) are names, created if missing."""
+    # Resolve these first, so a failure here doesn't leave an empty recipe behind.
+    requested: dict[OrganizerKind, list[str] | None] = {"tags": tags, "categories": categories, "tools": kitchen_tools}
+    organizers = {
+        _RECIPE_FIELDS[kind]: await _resolve_organizers(kind, names)
+        for kind, given in requested.items()
+        if (names := _clean_names(given))
+    }
     slug = await mealie().post("/api/recipes", {"name": name})
     patch: dict[str, Any] = {
         "description": description,
@@ -187,6 +210,7 @@ async def create_recipe(
         patch["totalTime"] = total_time
     if source_url:
         patch["orgURL"] = source_url
+    patch.update(organizers)
     return recipe_full(await mealie().patch(f"/api/recipes/{slug}", patch))
 
 
@@ -204,7 +228,8 @@ async def update_recipe(
     rating: int | None = None,
 ) -> dict[str, Any]:
     """Update parts of a recipe. Only the fields you pass are changed; ingredients/instructions
-    replace the whole list when given."""
+    replace the whole list when given. For tags, categories or kitchen tools use set_recipe_tags,
+    set_recipe_categories or set_recipe_kitchen_tools."""
     patch: dict[str, Any] = {}
     if name is not None:
         patch["name"] = name
@@ -270,36 +295,48 @@ def _clean_names(names: list[str] | None) -> list[str]:
     return [n.strip() for n in (names or []) if n and n.strip()]
 
 
-def _tag_matches(tag: dict, name: str) -> bool:
-    key = name.casefold()
-    return (tag.get("name") or "").casefold() == key or (tag.get("slug") or "").casefold() == key
+def _organizer_key(name: str) -> str:
+    """Reduce a name roughly the way Mealie builds slugs. Mealie refuses a second item with the
+    same slug, so "Kid Friendly" has to find an existing "Kid-Friendly"."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", name.casefold()) if not unicodedata.combining(c))
+    return re.sub(r"[\W_]+", "-", plain).strip("-") or name.casefold()
 
 
-def _tag_ref(tag: dict) -> dict[str, Any]:
-    return {"id": tag["id"], "name": tag["name"], "slug": tag["slug"]}
+def _organizer_matches(item: dict, name: str) -> bool:
+    key = _organizer_key(name)
+    return key in (_organizer_key(item.get("name") or ""), _organizer_key(item.get("slug") or ""))
 
 
-async def _apply_recipe_tags(slug: str, add: list[str], remove: list[str]) -> dict:
-    """Add/remove tags on a recipe by name or slug, creating missing tags. Returns the patched recipe."""
+OrganizerKind = Literal["tags", "categories", "tools"]
+_RECIPE_FIELDS: dict[OrganizerKind, str] = {"tags": "tags", "categories": "recipeCategory", "tools": "tools"}
+
+
+async def _resolve_organizers(kind: OrganizerKind, names: list[str]) -> list[dict]:
+    """Look up tags/categories/kitchen tools by name or slug, creating the ones that don't exist."""
+    existing: list[dict] = (await mealie().get(f"/api/organizers/{kind}", {"perPage": -1})).get("items", [])
+    found = []
+    for name in names:
+        item = next((i for i in existing if _organizer_matches(i, name)), None)
+        if item is None:
+            item = await mealie().post(f"/api/organizers/{kind}", {"name": name})
+            existing.append(item)
+        found.append(item)
+    return found
+
+
+async def _apply_organizers(
+    slug: str, kind: OrganizerKind, add: list[str] | None, remove: list[str] | None = None
+) -> dict:
+    """Add/remove a recipe's tags, categories or kitchen tools, keeping the others. Returns the patched recipe."""
     add, remove = _clean_names(add), _clean_names(remove)
-    recipe = await mealie().get(f"/api/recipes/{slug}")
-    current: list[dict] = recipe.get("tags") or []
-
-    to_add: list[dict] = []
-    if add:
-        existing: list[dict] = (await mealie().get("/api/organizers/tags", {"perPage": -1})).get("items", [])
-        for name in add:
-            tag = next((t for t in existing if _tag_matches(t, name)), None)
-            if tag is None:
-                tag = await mealie().post("/api/organizers/tags", {"name": name})
-                existing.append(tag)
-            to_add.append(tag)
-
+    field = _RECIPE_FIELDS[kind]
+    current: list[dict] = (await mealie().get(f"/api/recipes/{slug}")).get(field) or []
+    to_add = await _resolve_organizers(kind, add) if add else []
     merged: dict[str, dict] = {}
-    for tag in [*current, *to_add]:
-        if not any(_tag_matches(tag, name) for name in remove):
-            merged.setdefault(tag["id"], _tag_ref(tag))
-    return await mealie().patch(f"/api/recipes/{slug}", {"tags": list(merged.values())})
+    for item in [*current, *to_add]:
+        if not any(_organizer_matches(item, name) for name in remove):
+            merged.setdefault(item["id"], item)
+    return await mealie().patch(f"/api/recipes/{slug}", {field: list(merged.values())})
 
 
 @mcp.tool(annotations=WRITE)
@@ -309,8 +346,57 @@ async def set_recipe_tags(slug: str, add: list[str] | None = None, remove: list[
     kept. Returns the recipe's final tag names."""
     if not _clean_names(add) and not _clean_names(remove):
         raise ValueError("nothing to update: give tags to add or remove")
-    recipe = await _apply_recipe_tags(slug, add or [], remove or [])
+    recipe = await _apply_organizers(slug, "tags", add, remove)
     return [t.get("name", "") for t in recipe.get("tags") or []]
+
+
+@mcp.tool(annotations=WRITE)
+async def set_recipe_categories(slug: str, add: list[str] | None = None, remove: list[str] | None = None) -> list[str]:
+    """Add and/or remove categories on a recipe. Category names are free text, matched
+    case-insensitively by name or slug; categories in `add` that don't exist yet are created.
+    Categories not named in `remove` are kept. Returns the recipe's final category names."""
+    if not _clean_names(add) and not _clean_names(remove):
+        raise ValueError("nothing to update: give categories to add or remove")
+    recipe = await _apply_organizers(slug, "categories", add, remove)
+    return [c.get("name", "") for c in recipe.get("recipeCategory") or []]
+
+
+@mcp.tool(annotations=WRITE)
+async def set_recipe_kitchen_tools(slug: str, add: list[str] | None = None, remove: list[str] | None = None) -> list[str]:
+    """Add and/or remove the kitchen tools (equipment such as "Dutch oven") a recipe needs. Names
+    are free text, matched case-insensitively by name or slug; ones in `add` that don't exist yet
+    are created. Kitchen tools not named in `remove` are kept. Returns the recipe's final list."""
+    if not _clean_names(add) and not _clean_names(remove):
+        raise ValueError("nothing to update: give kitchen tools to add or remove")
+    recipe = await _apply_organizers(slug, "tools", add, remove)
+    return [t.get("name", "") for t in recipe.get("tools") or []]
+
+
+@mcp.tool(annotations=WRITE)
+async def create_organizers(
+    tags: list[str] | None = None,
+    categories: list[str] | None = None,
+    kitchen_tools: list[str] | None = None,
+) -> dict[str, list[str]]:
+    """Create tags, categories and/or kitchen tools without adding them to a recipe. Ones that
+    already exist are left alone. Returns the resulting names. To put them on a recipe, use
+    set_recipe_tags, set_recipe_categories or set_recipe_kitchen_tools, which also create them."""
+    wanted: dict[OrganizerKind, list[str]] = {
+        "tags": _clean_names(tags),
+        "categories": _clean_names(categories),
+        "tools": _clean_names(kitchen_tools),
+    }
+    if not any(wanted.values()):
+        raise ValueError("nothing to create: give tags, categories or kitchen_tools")
+    names = {k: [i["name"] for i in await _resolve_organizers(k, v)] if v else [] for k, v in wanted.items()}
+    return {"tags": names["tags"], "categories": names["categories"], "kitchen_tools": names["tools"]}
+
+
+@mcp.tool(annotations=READ)
+async def list_kitchen_tools() -> list[str]:
+    """List the names of all kitchen tools (equipment such as "Dutch oven") known to Mealie."""
+    data = await mealie().get("/api/organizers/tools", {"perPage": -1})
+    return sorted(t["name"] for t in data.get("items", []))
 
 
 @mcp.tool(annotations=READ)
