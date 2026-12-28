@@ -11,6 +11,8 @@ from datetime import date, timedelta
 from typing import Any, Literal
 
 import uvicorn
+from pydantic import BaseModel, ConfigDict
+from pydantic.json_schema import SkipJsonSchema
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
@@ -229,18 +231,33 @@ async def update_recipe(
 _IMAGE_TYPES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif"}
 
 
-@mcp.tool(annotations=WRITE)
+class AttachedFile(BaseModel):
+    """A file attached in the chat, as a temporary https download link."""
+
+    # The field names and which are required follow ChatGPT's `openai/fileParams` contract.
+    model_config = ConfigDict(extra="forbid")
+
+    download_url: str
+    file_id: str
+    mime_type: str = ""
+    file_name: str = ""
+
+
+@mcp.tool(annotations=WRITE, meta={"openai/fileParams": ["file"]})
 async def set_recipe_image(
     slug: str,
+    file: AttachedFile | SkipJsonSchema[None] = None,
     image_url: str | None = None,
     image_base64: str | None = None,
     extension: Literal["jpg", "jpeg", "png", "webp", "gif"] = "jpg",
 ) -> dict[str, Any]:
-    """Set or replace a recipe's picture. Give either image_url (Mealie downloads it) or
-    image_base64 (raw base64 image data, with extension matching its format). Replaces any
-    existing image."""
-    if bool(image_url) == bool(image_base64):
-        raise ValueError("provide exactly one of image_url or image_base64")
+    """Set or replace a recipe's picture. Give exactly one of: file (an image attached in the
+    chat), image_url (a direct image link), or image_base64 (raw base64 image data, with
+    extension matching its format; last resort). Replaces any existing image."""
+    if sum(map(bool, (file, image_url, image_base64))) != 1:
+        raise ValueError("provide exactly one of file, image_url or image_base64")
+    if file:
+        image_url = file.download_url  # Mealie downloads it, and refuses private addresses
     if image_url:
         await mealie().post(f"/api/recipes/{slug}/image", {"url": image_url})
     else:
