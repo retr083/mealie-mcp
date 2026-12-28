@@ -11,6 +11,9 @@ dependencies = [
     "python-multipart>=0.0.9",
 ]
 
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
 [project.scripts]
 mealie-mcp = "mealie_mcp.server:main"
 
